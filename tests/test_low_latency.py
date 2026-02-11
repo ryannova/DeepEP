@@ -1,16 +1,17 @@
 import argparse
 import os
+import datetime
 import random
 import torch
 import torch.distributed as dist
 from functools import partial
-from typing import Literal, Set
+from typing import Literal
 
 import deep_ep
 from utils import init_dist, bench, bench_kineto, calc_diff, hash_tensor, per_token_cast_back, backend_aware_all_gather_into_tensor
 
 
-def simulate_failure_and_skip(rank: int, api: Literal["dispatch", "combine", "clean"], expected_masked_ranks: Set[int]):
+def simulate_failure_and_skip(rank: int, api: Literal["dispatch", "combine", "clean"], expected_masked_ranks: set[int]):
     # Simulates rank failure when the rank first calls the corresponding communication API
     failed_api_ranks = {
         # API -> rank to fail (rank fails when it first calls the corresponding communication API)
@@ -30,7 +31,7 @@ def simulate_failure_and_skip(rank: int, api: Literal["dispatch", "combine", "cl
 
 
 def query_mask_buffer_and_check(api: Literal["dispatch", "combine", "clean"], buffer: deep_ep.Buffer, mask_status: torch.Tensor,
-                                expected_masked_ranks: Set[int]):
+                                expected_masked_ranks: set[int]):
     buffer.low_latency_query_mask_buffer(mask_status)
     assert set(mask_status.nonzero().squeeze(-1).tolist()) == expected_masked_ranks
 
@@ -45,7 +46,11 @@ def test_main(num_tokens: int,
               buffer: deep_ep.Buffer,
               use_logfmt: bool = False,
               shrink_test: bool = False,
-              seed: int = 0):
+              use_dist_barrier: bool = False,
+              seed: int = 0,
+              num_tests: int = 30,
+              print_trace: bool = False,
+              trace_file=None):
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
 
@@ -200,19 +205,26 @@ def test_main(num_tokens: int,
 
     # noinspection PyShadowingNames
     def test_func(return_recv_hook: bool):
+        if use_dist_barrier:
+            dist.barrier(group=group)
         recv_x, recv_count, handle, event, hook = \
             buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
                                         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
                                         use_fp8=True, async_finish=False, return_recv_hook=return_recv_hook)
-        large_gemm_with_hook(hook) if return_recv_hook else None
+        if return_recv_hook:
+            large_gemm_with_hook(hook)
+        
+        if use_dist_barrier:
+            dist.barrier(group=group)
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x,
                                                              topk_idx,
                                                              topk_weights,
                                                              handle,
                                                              use_logfmt=use_logfmt,
                                                              return_recv_hook=return_recv_hook)
-        large_gemm_with_hook(hook) if return_recv_hook else None
-
+        if return_recv_hook:
+            large_gemm_with_hook(hook)
+        
     # Calculate bandwidth
     num_fp8_bytes, num_bf16_bytes = (hidden + hidden / 128 * 4 + 16), hidden * 2
     num_logfmt10_bytes = hidden * 10 / 8 + hidden / 128 * 4
@@ -223,7 +235,7 @@ def test_main(num_tokens: int,
         num_combine_comm_bytes += (num_logfmt10_bytes if use_logfmt else num_bf16_bytes) * num_selections
 
     # Dispatch + combine testing
-    avg_t, min_t, max_t = bench(partial(test_func, return_recv_hook=False))
+    avg_t, min_t, max_t = bench(partial(test_func, return_recv_hook=False), num_tests=num_tests, print_trace=print_trace, trace_file=trace_file)
     print(
         f'[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
         f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us',
@@ -231,12 +243,15 @@ def test_main(num_tokens: int,
 
     # Separate profiling
     for return_recv_hook in (False, True):
-        group.barrier()
+        # group.barrier()
         dispatch_t, combine_t = bench_kineto(partial(test_func, return_recv_hook=return_recv_hook),
                                              kernel_names=('dispatch', 'combine'),
                                              barrier_comm_profiling=True,
                                              suppress_kineto_output=True,
-                                             num_kernels_per_period=2 if return_recv_hook else 1)
+                                             num_kernels_per_period=2 if return_recv_hook else 1,
+                                             num_tests=num_tests,
+                                             print_trace=print_trace,
+                                             trace_file=trace_file)
         if not return_recv_hook:
             print(
                 f'[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | '
@@ -267,43 +282,66 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl,
                             enable_shrink=args.shrink_test)
-    test_main(num_tokens,
-              hidden,
-              num_experts,
-              num_topk,
-              rank,
-              num_ranks,
-              group,
-              buffer,
-              use_logfmt=args.use_logfmt,
-              shrink_test=args.shrink_test,
-              seed=1)
 
-    do_pressure_test = args.pressure_test
-    for seed in range(int(1e9) if do_pressure_test else 0):
-        if local_rank == 0:
-            print(f'Testing with seed {seed} ...', flush=True)
-        ref_hash = test_main(num_tokens,
-                             hidden,
-                             num_experts,
-                             num_topk,
-                             rank,
-                             num_ranks,
-                             group,
-                             buffer,
-                             use_logfmt=args.use_logfmt,
-                             seed=seed)
-        for _ in range(20):
-            assert test_main(num_tokens,
-                             hidden,
-                             num_experts,
-                             num_topk,
-                             rank,
-                             num_ranks,
-                             group,
-                             buffer,
-                             use_logfmt=args.use_logfmt,
-                             seed=seed) == ref_hash, f'Error: seed={seed}'
+    trace_file = None
+    if args.save_trace:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"trace_rank{rank}_{timestamp}.log"
+        trace_file = open(filename, "w")
+
+    try:
+        test_main(num_tokens,
+                  hidden,
+                  num_experts,
+                  num_topk,
+                  rank,
+                  num_ranks,
+                  group,
+                  buffer,
+                  use_logfmt=args.use_logfmt,
+                  shrink_test=args.shrink_test,
+                  use_dist_barrier=args.use_dist_barrier,
+                  seed=1,
+                  num_tests=args.num_tests,
+                  print_trace=args.print_trace,
+                  trace_file=trace_file)
+
+        do_pressure_test = args.pressure_test
+        for seed in range(int(1e9) if do_pressure_test else 0):
+            if local_rank == 0:
+                print(f'Testing with seed {seed} ...', flush=True)
+            ref_hash = test_main(num_tokens,
+                                 hidden,
+                                 num_experts,
+                                 num_topk,
+                                 rank,
+                                 num_ranks,
+                                 group,
+                                 buffer,
+                                 use_logfmt=args.use_logfmt,
+                                 use_dist_barrier=args.use_dist_barrier,
+                                 seed=seed,
+                                 num_tests=args.num_tests,
+                                 print_trace=args.print_trace,
+                                 trace_file=trace_file)
+            for _ in range(20):
+                assert test_main(num_tokens,
+                                 hidden,
+                                 num_experts,
+                                 num_topk,
+                                 rank,
+                                 num_ranks,
+                                 group,
+                                 buffer,
+                                 use_logfmt=args.use_logfmt,
+                                 use_dist_barrier=args.use_dist_barrier,
+                                 seed=seed,
+                                 num_tests=args.num_tests,
+                                 print_trace=args.print_trace,
+                                 trace_file=trace_file) == ref_hash, f'Error: seed={seed}'
+    finally:
+        if trace_file:
+            trace_file.close()
 
     #Destroy the buffer runtime and communication group
     #"""
@@ -327,6 +365,10 @@ if __name__ == '__main__':
     parser.add_argument('--use-logfmt', action='store_true', help='Whether to test LogFMT combine')
     parser.add_argument("--pressure-test", action='store_true', help='Whether to do pressure test')
     parser.add_argument("--shrink-test", action='store_true', help='Whether to simulate failure and test shrink mode')
+    parser.add_argument("--use-dist-barrier", action='store_true', help='Use dist.barrier(group=group) instead of group.barrier()')
+    parser.add_argument('--num-tests', type=int, default=30, help='Number of tests for benchmarking (default: 30)')
+    parser.add_argument('--print-trace', action='store_true', help='Whether to print trace outputs')
+    parser.add_argument('--save-trace', action='store_true', help='Whether to save trace outputs to file')
     args = parser.parse_args()
 
     if 'SLURM_PROCID' in os.environ and 'SLURM_NTASKS_PER_NODE' in os.environ:
